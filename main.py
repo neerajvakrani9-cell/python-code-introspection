@@ -1,71 +1,71 @@
-from fastapi import FastAPI, UploadFile, File, BackgroundTasks
-from fastapi.responses import FileResponse
-from fastapi.middleware.cors import CORSMiddleware
-import importlib
-import inspect  # <-- The new module added here at the top
-import ollama
-import uvicorn
-import shutil
-import os
+"""Optional loopback web interface. Run with python main.py."""
+from pathlib import Path
 
-app = FastAPI()
+from fastapi import FastAPI, File, Request, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+from inventory import LIMIT, ModelError, SourceError, analyze, page
 
-# A helper function to clean up files
-def remove_file(path: str):
-    if os.path.exists(path):
-        os.remove(path)
+app = FastAPI(title="Python Code Introspection", docs_url=None, redoc_url=None)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
+
+
+@app.middleware("http")
+async def local_only(request: Request, call_next):
+    if request.method == "POST":
+        origin = request.headers.get("origin")
+        if origin and origin != str(request.base_url).rstrip("/"):
+            return JSONResponse({"detail": "Use the local application."}, status_code=403)
+        length = request.headers.get("content-length", "")
+        if not length.isdecimal() or len(length) > 9 or request.headers.get("transfer-encoding"):
+            return JSONResponse({"detail": "A fixed request length is required."}, status_code=411)
+        if int(length) > LIMIT + 8192:
+            return JSONResponse({"detail": "Request too large."}, status_code=413)
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+        "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+    )
+    return response
+
+
+@app.exception_handler(SourceError)
+async def invalid_source(request: Request, exc: SourceError):
+    return JSONResponse({"detail": str(exc)}, status_code=422)
+
+
+@app.exception_handler(ModelError)
+async def unavailable(request: Request, exc: ModelError):
+    return JSONResponse({"detail": str(exc)}, status_code=503)
+
+
+@app.get("/", response_class=HTMLResponse)
+def home():
+    sample = Path(__file__).with_name("sample.py").read_bytes()
+    return page(analyze(sample), interactive=True)
+
+
+def inspect_file(file: UploadFile, notes: bool) -> dict:
+    if not (file.filename or "").lower().endswith(".py"):
+        raise SourceError("Choose a Python (.py) file.")
+    return analyze(file.file.read(LIMIT + 1), notes=notes)
+
+
+@app.post("/inspect")
+def inspect_source(file: UploadFile = File(...), notes: bool = False):
+    return inspect_file(file, notes)
+
 
 @app.post("/generate-readme")
-async def generate_readme(background_tasks: BackgroundTasks, file: UploadFile = File(...)):
-    # 1. Save uploaded file temporarily
-    file_location = f"{file.filename}"
-    with open(file_location, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
-    
-    # 2. Extract the actual source code instead of just names
-    module_name = file.filename.replace(".py", "")
-    try:
-        mod = importlib.import_module(module_name)
-        importlib.reload(mod)
-        
-        # Get the actual code for every custom function
-        features = {}
-        for name, obj in inspect.getmembers(mod):
-            # Check if it is a function, has no underscores, AND was created in this specific file
-            if not name.startswith("__") and inspect.isfunction(obj) and inspect.getmodule(obj) == mod:
-                features[name] = inspect.getsource(obj)
-                
-    except Exception as e:
-        return {"error": f"Could not read python file: {str(e)}"}
-        
-    # 3. Update the prompt to tell the AI it is reading real code
-    prompt = (
-        f"You are a technical writer. Create a detailed README.md file for a Python script.\n"
-        f"Here is the exact source code for the custom functions in this script: {features}\n"
-        "Explain what this specific code does, what parameters the functions take, and write a brief description for each one."
-    )
-    
-    # 4. Generate text with Ollama
-    response = ollama.generate(model='llama3.2', prompt=prompt)
-    
-    # 5. Save the AI's text to a new Markdown file
-    output_name = f"{module_name}_README.md"
-    with open(output_name, "w") as output_file:
-        output_file.write(response['response'])
-    
-    # 6. Tell the server to delete both files AFTER the download completes
-    background_tasks.add_task(remove_file, file_location)
-    background_tasks.add_task(remove_file, output_name)
-    
-    # 7. Send the physical file back to the browser
-    return FileResponse(output_name, media_type="text/markdown", filename=output_name)
+def generate_readme(file: UploadFile = File(...), notes: bool = False):
+    report = inspect_file(file, notes)
+    return Response(report["markdown"], media_type="text/markdown",
+                    headers={"Content-Disposition": 'attachment; filename="README.md"'})
+
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    import uvicorn
+    uvicorn.run(app, host="127.0.0.1", port=8000, access_log=False)
