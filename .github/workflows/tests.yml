@@ -1,0 +1,27 @@
+name: Python tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Static analysis and HTTP API
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Test the standard library CLI and sample exports
+        run: python3 -m unittest -v test_inventory.InventoryTests
+      - name: Test the optional FastAPI interface
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --only-binary=:all: -r requirements.txt 'httpx>=0.28,<1'
+          .venv/bin/python -c 'import httpx; from fastapi.testclient import TestClient'
+          .venv/bin/python -m unittest -v test_inventory.WebTests
